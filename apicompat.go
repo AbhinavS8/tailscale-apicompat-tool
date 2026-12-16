@@ -10,6 +10,9 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+
+	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/module"
 )
 
 func main() {
@@ -30,6 +33,16 @@ func main() {
 }
 
 type moduleInfo struct {
+	modRoot string
+	goModPath string
+	modPath string
+	
+	goModData []byte        // content of go.mod
+	goSumData []byte        // content of go.sum
+	goModFile *modfile.File // parsed go.mod file
+
+	diagnostics []string            // problems not related to loading specific packages
+
 }
 
 type report struct {
@@ -78,7 +91,7 @@ func findModuleRoot(dir string) (string, error) {
 	d := filepath.Clean(dir)
 	for {
 		if fi, err := os.Stat(filepath.Join(d, "go.mod")); err == nil && !fi.IsDir() {
-			return dir, nil
+			return d, nil
 		}
 		parent := filepath.Dir(d)
 		if parent == d {
@@ -90,7 +103,43 @@ func findModuleRoot(dir string) (string, error) {
 }
 
 func loadLocalModule(ctx context.Context, modRoot string) (m moduleInfo, err error) {
+	
+	m = moduleInfo{
+		modRoot:   modRoot,
+		goModPath: filepath.Join(modRoot, "go.mod"),
+	}
+
+	m.goModData, err = os.ReadFile(m.goModPath)
+	if err != nil {
+		return moduleInfo{}, err
+	}
+	m.goModFile, err = modfile.ParseLax(m.goModPath, m.goModData, nil)
+	if err != nil {
+		return moduleInfo{}, err
+	}
+	if m.goModFile.Module == nil {
+		return moduleInfo{}, fmt.Errorf("%s: module directive is missing", m.goModPath)
+	}
+	m.modPath = m.goModFile.Module.Mod.Path
+	if err := module.CheckPath(m.modPath); err != nil {
+		return moduleInfo{}, err
+	}
+
+	if m.goModFile.Go == nil {
+		m.diagnostics = append(m.diagnostics, "go.mod: go directive is missing")
+	}
+	
+	tmpModRoot, err := copyModuleToTempDir(m.modPath, m.modRoot)
+	if err != nil {
+		return moduleInfo{}, err
+	}
+
+	
 	return moduleInfo{}, nil
+}
+
+func copyModuleToTempDir(modPath, modRoot string) (dir string, err error) {
+	return "",nil
 }
 
 func loadDownloadedModule(ctx context.Context, version string) (m moduleInfo, err error) {
