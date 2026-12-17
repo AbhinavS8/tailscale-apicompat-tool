@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
+	"golang.org/x/tools/go/packages"
 )
 
 func main() {
@@ -42,6 +43,7 @@ type moduleInfo struct {
 	goModFile *modfile.File // parsed go.mod file
 
 	diagnostics []string            // problems not related to loading specific packages
+	pkgs        []*packages.Package // loaded packages with type information
 
 }
 
@@ -134,12 +136,42 @@ func loadLocalModule(ctx context.Context, modRoot string) (m moduleInfo, err err
 		return moduleInfo{}, err
 	}
 
-	
-	return moduleInfo{}, nil
+	defer func() {
+		if rerr := os.RemoveAll(tmpModRoot); err == nil && rerr != nil {
+			err = fmt.Errorf("removing temporary module directory: %v", rerr)
+		}
+	}()
+	tmpLoadDir, tmpGoModData, tmpGoSumData, pkgPaths, prepareDiagnostics, err := prepareLoadDir(ctx, m.goModFile, m.modPath, tmpModRoot, false)
+	if err != nil {
+		return moduleInfo{}, err
+	}
+	defer func() {
+		if rerr := os.RemoveAll(tmpLoadDir); err == nil && rerr != nil {
+			err = fmt.Errorf("removing temporary load directory: %v", rerr)
+		}
+	}()
+
+	var loadDiagnostics []string
+	m.pkgs, loadDiagnostics, err = loadPackages(ctx, m.modPath, tmpModRoot, tmpLoadDir, tmpGoModData, tmpGoSumData, pkgPaths)
+	if err != nil {
+		return moduleInfo{}, err
+	}
+
+	m.diagnostics = append(m.diagnostics, prepareDiagnostics...)
+	m.diagnostics = append(m.diagnostics, loadDiagnostics...)
+	return m, nil
 }
 
 func copyModuleToTempDir(modPath, modRoot string) (dir string, err error) {
 	return "",nil
+}
+
+func prepareLoadDir(ctx context.Context, modFile *modfile.File, modPath, modRoot string, cached bool) (dir string, goModData, goSumData []byte, pkgPaths []string, diagnostics []string, err error) {
+	return "", nil, nil, nil, nil, nil
+}
+
+func loadPackages(ctx context.Context, modPath, modRoot, loadDir string, goModData, goSumData []byte, pkgPaths []string) (pkgs []*packages.Package, diagnostics []string, err error) {
+	return nil,nil,nil
 }
 
 func loadDownloadedModule(ctx context.Context, version string) (m moduleInfo, err error) {
