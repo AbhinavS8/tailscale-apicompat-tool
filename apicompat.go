@@ -4,15 +4,19 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"os"
+	"strings"
+	"os/exec"
 	"path/filepath"
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
+	"golang.org/x/mod/zip"
 	"golang.org/x/tools/go/packages"
 )
 
@@ -34,10 +38,10 @@ func main() {
 }
 
 type moduleInfo struct {
-	modRoot string
+	modRoot   string
 	goModPath string
-	modPath string
-	
+	modPath   string
+
 	goModData []byte        // content of go.mod
 	goSumData []byte        // content of go.sum
 	goModFile *modfile.File // parsed go.mod file
@@ -86,7 +90,7 @@ func runCheck(ctx context.Context, w io.Writer, dir string, args []string) (succ
 	// return report.isSuccessful(), nil
 
 	fmt.Println(report)
-	return true,nil;
+	return true, nil
 }
 
 func findModuleRoot(dir string) (string, error) {
@@ -105,7 +109,7 @@ func findModuleRoot(dir string) (string, error) {
 }
 
 func loadLocalModule(ctx context.Context, modRoot string) (m moduleInfo, err error) {
-	
+
 	m = moduleInfo{
 		modRoot:   modRoot,
 		goModPath: filepath.Join(modRoot, "go.mod"),
@@ -130,7 +134,7 @@ func loadLocalModule(ctx context.Context, modRoot string) (m moduleInfo, err err
 	if m.goModFile.Go == nil {
 		m.diagnostics = append(m.diagnostics, "go.mod: go directive is missing")
 	}
-	
+
 	tmpModRoot, err := copyModuleToTempDir(m.modPath, m.modRoot)
 	if err != nil {
 		return moduleInfo{}, err
@@ -141,7 +145,7 @@ func loadLocalModule(ctx context.Context, modRoot string) (m moduleInfo, err err
 			err = fmt.Errorf("removing temporary module directory: %v", rerr)
 		}
 	}()
-	tmpLoadDir, tmpGoModData, tmpGoSumData, pkgPaths, prepareDiagnostics, err := prepareLoadDir(ctx, m.goModFile, m.modPath, tmpModRoot, false)
+	tmpLoadDir, tmpGoModData, tmpGoSumData, pkgPaths, prepareDiagnostics, err := prepareLoadDir(ctx, m.goModFile, m.modPath, tmpModRoot, "", false)
 	if err != nil {
 		return moduleInfo{}, err
 	}
@@ -163,15 +167,213 @@ func loadLocalModule(ctx context.Context, modRoot string) (m moduleInfo, err err
 }
 
 func copyModuleToTempDir(modPath, modRoot string) (dir string, err error) {
-	return "",nil
+	m := module.Version{Path: modPath, Version: "v0.0.0-apicompat"}
+
+	zipFile, err := os.CreateTemp("", "apicompat-*.zip")
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		zipFile.Close()
+		os.Remove(zipFile.Name())
+	}()
+
+	dir, err = os.MkdirTemp("", "apicompat")
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if err != nil {
+			os.RemoveAll(dir)
+			dir = ""
+		}
+	}()
+
+	if err := zip.CreateFromDir(zipFile, m, modRoot); err != nil {
+		var e zip.FileErrorList
+		if errors.As(err, &e) {
+			return "", e
+		}
+		return "", err
+	}
+	if err := zipFile.Close(); err != nil {
+		return "", err
+	}
+	if err := zip.Unzip(dir, m, zipFile.Name()); err != nil {
+		return "", err
+	}
+	return dir, nil
 }
 
-func prepareLoadDir(ctx context.Context, modFile *modfile.File, modPath, modRoot string, cached bool) (dir string, goModData, goSumData []byte, pkgPaths []string, diagnostics []string, err error) {
-	return "", nil, nil, nil, nil, nil
+func prepareLoadDir(ctx context.Context, modFile *modfile.File, modPath, modRoot, version string, cached bool) (dir string, goModData, goSumData []byte, pkgPaths []string, diagnostics []string, err error) {
+	defer func() {
+		if err != nil {
+			if cached {
+				err = fmt.Errorf("preparing to load packages for %s@%s: %w", modPath, version, err)
+			} else {
+				err = fmt.Errorf("preparing to load packages for %s: %w", modPath, err)
+			}
+		}
+	}()
+
+
+	dir, err = os.MkdirTemp("", "apicompat-load")
+	if err != nil {
+		return "", nil, nil, nil, nil, err
+	}
+
+	f := &modfile.File{}
+	f.AddModuleStmt("apicompat-load-module")
+	f.AddRequire(modPath, version)
+	if !cached {
+		// Replace all versions of modPath with the local module directory
+		f.AddReplace(modPath, "", modRoot, "")
+	}
+	if modFile != nil {
+		if modFile.Go != nil {
+			f.AddGoStmt(modFile.Go.Version)
+		}
+		for _, r := range modFile.Require {
+			f.AddRequire(r.Mod.Path, r.Mod.Version)
+		}
+	}
+	goModData, err = f.Format()
+	if err != nil {
+		return "", nil, nil, nil, nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), goModData, 0666); err != nil {
+		return "", nil, nil, nil, nil, err
+	}
+
+	goSumData, err = os.ReadFile(filepath.Join(modRoot, "go.sum"))
+	if err != nil && !os.IsNotExist(err) {
+		return "", nil, nil, nil, nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.sum"), goSumData, 0666); err != nil {
+		return "", nil, nil, nil, nil, err
+	}
+
+	// Add a .go file with requirements, so that `go get` won't blat
+	// requirements.
+	fakeImports := &strings.Builder{}
+	fmt.Fprint(fakeImports, "package tmp\n")
+	imps, err := collectImportPaths(modPath, modRoot)
+	if err != nil {
+		return "", nil, nil, nil, nil, err
+	}
+	for _, imp := range imps {
+		fmt.Fprintf(fakeImports, "import _ %q\n", imp)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tmp.go"), []byte(fakeImports.String()), 0666); err != nil {
+		return "", nil, nil, nil, nil, err
+	}
+
+	// Add missing requirements.
+	cmd := exec.CommandContext(ctx, "go", "get", "-d", ".")
+	cmd.Env = copyEnv(ctx, cmd.Env)
+	cmd.Dir = dir
+	if _, err := cmd.Output(); err != nil {
+		return "", nil, nil, nil, nil, fmt.Errorf("looking for missing dependencies: %w", cleanCmdError(err))
+	}
+
+	// Report new requirements in go.mod.
+	goModPath := filepath.Join(dir, "go.mod")
+	loadReqs := func(data []byte) (reqs []module.Version, err error) {
+		modFile, err := modfile.ParseLax(goModPath, data, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range modFile.Require {
+			reqs = append(reqs, r.Mod)
+		}
+		return reqs, nil
+	}
+
+	oldReqs, err := loadReqs(goModData)
+	if err != nil {
+		return "", nil, nil, nil, nil, err
+	}
+	newGoModData, err := os.ReadFile(goModPath)
+	if err != nil {
+		return "", nil, nil, nil, nil, err
+	}
+	newReqs, err := loadReqs(newGoModData)
+	if err != nil {
+		return "", nil, nil, nil, nil, err
+	}
+
+	oldMap := make(map[module.Version]bool)
+	for _, req := range oldReqs {
+		oldMap[req] = true
+	}
+	var missing []module.Version
+	for _, req := range newReqs {
+		// Ignore cyclic imports, since a module never needs to require itself.
+		if req.Path == modPath {
+			continue
+		}
+		if !oldMap[req] {
+			missing = append(missing, req)
+		}
+	}
+
+	if len(missing) > 0 {
+		var missingReqs []string
+		for _, m := range missing {
+			missingReqs = append(missingReqs, m.String())
+		}
+		diagnostics = append(diagnostics, fmt.Sprintf("go.mod: the following requirements are needed\n\t%s\nRun 'go mod tidy' to add missing requirements.", strings.Join(missingReqs, "\n\t")))
+		return dir, goModData, goSumData, imps, diagnostics, nil
+	}
+
+	// Cached modules may have no go.sum.
+	// We skip comparison because a downloaded module is outside the user's
+	// control.
+	// if !cached {
+	// 	// Check if 'go get' added new hashes to go.sum.
+	// 	goSumPath := filepath.Join(dir, "go.sum")
+	// 	newGoSumData, err := os.ReadFile(goSumPath)
+	// 	if err != nil {
+	// 		if !os.IsNotExist(err) {
+	// 			return "", nil, nil, nil, nil, err
+	// 		}
+	// 		// If the sum doesn't exist, that's ok: we'll treat "no go.sum" like
+	// 		// "empty go.sum".
+	// 	}
+
+	// 	if !sumsMatchIgnoringPath(string(goSumData), string(newGoSumData), modPath) {
+	// 		diagnostics = append(diagnostics, "go.sum: one or more sums are missing. Run 'go mod tidy' to add missing sums.")
+	// 	}
+	// }
+
+	return dir, goModData, goSumData, imps, diagnostics, nil
+}
+
+func copyEnv(ctx context.Context, current []string) []string {
+	env, ok := ctx.Value("env").([]string)
+	if !ok {
+		return current
+	}
+	clone := make([]string, len(env))
+	copy(clone, env)
+	return clone
+}
+
+func cleanCmdError(err error) error {
+	if xerr, ok := err.(*exec.ExitError); ok {
+		if stderr := strings.TrimSpace(string(xerr.Stderr)); stderr != "" {
+			return errors.New(stderr)
+		}
+	}
+	return err
+}
+
+func collectImportPaths(modPath, root string) (importPaths []string, _ error) {
+	return nil,nil
 }
 
 func loadPackages(ctx context.Context, modPath, modRoot, loadDir string, goModData, goSumData []byte, pkgPaths []string) (pkgs []*packages.Package, diagnostics []string, err error) {
-	return nil,nil,nil
+	return nil, nil, nil
 }
 
 func loadDownloadedModule(ctx context.Context, version string) (m moduleInfo, err error) {
