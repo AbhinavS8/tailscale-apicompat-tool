@@ -7,15 +7,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/build"
 	"io"
 	"log"
 	"os"
-	"strings"
 	"os/exec"
-	"go/build"
 	"path"
-	"sort"
 	"path/filepath"
+	"sort"
+	"strings"
 
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
@@ -41,9 +41,11 @@ func main() {
 }
 
 type moduleInfo struct {
-	modRoot   string
-	goModPath string
-	modPath   string
+	modRoot         string
+	goModPath       string
+	modPath         string
+	version         string
+	versionInferred bool
 
 	goModData []byte        // content of go.mod
 	goSumData []byte        // content of go.sum
@@ -78,7 +80,7 @@ func runCheck(ctx context.Context, w io.Writer, dir string, args []string) (succ
 		return false, err
 	}
 
-	base, err := loadDownloadedModule(ctx, baseVersion)
+	base, err := loadDownloadedModule(ctx, baseModPath, baseVersion)
 	if err != nil {
 		return false, err
 	}
@@ -218,7 +220,6 @@ func prepareLoadDir(ctx context.Context, modFile *modfile.File, modPath, modRoot
 			}
 		}
 	}()
-
 
 	dir, err = os.MkdirTemp("", "apicompat-load")
 	if err != nil {
@@ -450,8 +451,66 @@ func loadPackages(ctx context.Context, modPath, modRoot, loadDir string, goModDa
 	return pkgs, diagnostics, nil
 }
 
-func loadDownloadedModule(ctx context.Context, version string) (m moduleInfo, err error) {
-	return moduleInfo{}, nil
+func loadDownloadedModule(ctx context.Context, modPath, version string) (m moduleInfo, err error) {
+	m = moduleInfo{modPath: modPath}
+	if err := module.CheckPath(modPath); err != nil {
+		return moduleInfo{}, err
+	}
+
+	if version == "" {
+		// Unspecified version: use the highest version below max.
+		m.versionInferred = true
+		if m.version, err = inferBaseVersion(ctx, modPath); err != nil {
+			return moduleInfo{}, err
+		}
+		if m.version == "none" {
+			return m, nil
+		}
+	} else {
+		m.version = version
+	}
+
+	// Download the module into the cache and load the mod file.
+	// Note that goModPath is $GOMODCACHE/cache/download/$modPath/@v/$version.mod,
+	// which is not inside modRoot. This is what the go command uses. Even if
+	// the module didn't have a go.mod file, one will be synthesized there.
+	v := module.Version{Path: modPath, Version: m.version}
+	if m.modRoot, m.goModPath, err = downloadModule(ctx, v); err != nil {
+		return moduleInfo{}, err
+	}
+	if m.goModData, err = os.ReadFile(m.goModPath); err != nil {
+		return moduleInfo{}, err
+	}
+	if m.goModFile, err = modfile.ParseLax(m.goModPath, m.goModData, nil); err != nil {
+		return moduleInfo{}, err
+	}
+	if m.goModFile.Module == nil {
+		return moduleInfo{}, fmt.Errorf("%s: missing module directive", m.goModPath)
+	}
+	m.modPath = m.goModFile.Module.Mod.Path
+
+	// Load packages.
+	tmpLoadDir, tmpGoModData, tmpGoSumData, pkgPaths, _, err := prepareLoadDir(ctx, nil, m.modPath, m.modRoot, m.version, true)
+	if err != nil {
+		return moduleInfo{}, err
+	}
+	defer func() {
+		if rerr := os.RemoveAll(tmpLoadDir); err == nil && rerr != nil {
+			err = fmt.Errorf("removing temporary load directory: %v", err)
+		}
+	}()
+
+	if m.pkgs, _, err = loadPackages(ctx, m.modPath, m.modRoot, tmpLoadDir, tmpGoModData, tmpGoSumData, pkgPaths); err != nil {
+		return moduleInfo{}, err
+	}
+
+	return m, nil
+}
+
+func inferBaseVersion(ctx context.Context, modPath string) (baseVersion string, err error) {
+}
+
+func downloadModule(ctx context.Context, m module.Version) (modRoot, goModPath string, err error) {
 }
 
 func makeReleaseReport(ctx context.Context, base, release moduleInfo) (report, error) {
