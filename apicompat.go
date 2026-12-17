@@ -61,6 +61,12 @@ type moduleInfo struct {
 type report struct {
 	base    moduleInfo
 	release moduleInfo
+
+	packages                []packageReport
+	haveCompatibleChanges   bool
+	haveIncompatibleChanges bool
+	haveBaseErrors          bool
+	haveReleaseErrors       bool
 }
 
 func runCheck(ctx context.Context, w io.Writer, dir string, args []string) (success bool, err error) {
@@ -718,4 +724,24 @@ func trimPathPrefix(p, prefix string) (string, bool) {
 }
 
 func (r *report) addPackage(p packageReport) {
+	r.packages = append(r.packages, p)
+	if len(p.baseErrors) == 0 && len(p.releaseErrors) == 0 {
+		// Only count compatible and incompatible changes if there were no errors.
+		// When there are errors, definitions may be missing, and fixes may appear
+		// incompatible when they are not. Changes will still be reported, but
+		// they won't affect version validation or suggestions.
+		for _, c := range p.Changes {
+			if !c.Compatible && len(p.releaseErrors) == 0 {
+				r.haveIncompatibleChanges = true
+			} else if c.Compatible && len(p.baseErrors) == 0 && len(p.releaseErrors) == 0 {
+				r.haveCompatibleChanges = true
+			}
+		}
+	}
+	if len(p.baseErrors) > 0 {
+		r.haveBaseErrors = true
+	}
+	if len(p.releaseErrors) > 0 {
+		r.haveReleaseErrors = true
+	}
 }
