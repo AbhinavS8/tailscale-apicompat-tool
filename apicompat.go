@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"encoding/json"
 	"strings"
 
 	"golang.org/x/mod/modfile"
@@ -460,7 +461,7 @@ func loadDownloadedModule(ctx context.Context, modPath, version string) (m modul
 	if version == "" {
 		// Unspecified version: use the highest version below max.
 		m.versionInferred = true
-		if m.version, err = inferBaseVersion(ctx, modPath); err != nil {
+		if m.version, err = getBaseVersion(ctx, modPath); err != nil {
 			return moduleInfo{}, err
 		}
 		if m.version == "none" {
@@ -507,10 +508,59 @@ func loadDownloadedModule(ctx context.Context, modPath, version string) (m modul
 	return m, nil
 }
 
-func inferBaseVersion(ctx context.Context, modPath string) (baseVersion string, err error) {
+func getBaseVersion(ctx context.Context, modPath string) (baseVersion string, err error) {
+	// use @latest
+
 }
 
+// downloadModule downloads a specific version of a module to the
+// module cache using 'go mod download'.
 func downloadModule(ctx context.Context, m module.Version) (modRoot, goModPath string, err error) {
+	// defer func() {
+	// 	if err != nil {
+	// 		err = &downloadError{m: m, err: cleanCmdError(err)}
+	// 	}
+	// }()
+
+	// Run 'go mod download' from a temporary directory to avoid needing to load
+	// go.mod from gorelease's working directory (or a parent).
+	// go.mod may be broken, and we don't need it.
+	// TODO(golang.org/issue/36812): 'go mod download' reads go.mod even though
+	// we don't need information about the main module or the build list.
+	// If it didn't read go.mod in this case, we wouldn't need a temp directory.
+	tmpDir, err := os.MkdirTemp("", "gorelease-download")
+	if err != nil {
+		return "", "", err
+	}
+	defer os.Remove(tmpDir)
+	cmd := exec.CommandContext(ctx, "go", "mod", "download", "-json", "--", m.Path+"@"+m.Version)
+	cmd.Env = copyEnv(ctx, cmd.Env)
+	cmd.Dir = tmpDir
+	out, err := cmd.Output()
+	var xerr *exec.ExitError
+	if err != nil {
+		var ok bool
+		if xerr, ok = err.(*exec.ExitError); !ok {
+			return "", "", err
+		}
+	}
+
+	// If 'go mod download' exited unsuccessfully but printed well-formed JSON
+	// with an error, return that error.
+	parsed := struct{ Dir, GoMod, Error string }{}
+	if jsonErr := json.Unmarshal(out, &parsed); jsonErr != nil {
+		if xerr != nil {
+			return "", "", cleanCmdError(xerr)
+		}
+		return "", "", jsonErr
+	}
+	if parsed.Error != "" {
+		return "", "", errors.New(parsed.Error)
+	}
+	if xerr != nil {
+		return "", "", cleanCmdError(xerr)
+	}
+	return parsed.Dir, parsed.GoMod, nil
 }
 
 func makeReleaseReport(ctx context.Context, base, release moduleInfo) (report, error) {
