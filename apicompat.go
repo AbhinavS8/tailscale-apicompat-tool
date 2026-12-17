@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"go/build"
 	"path"
+	"sort"
 	"path/filepath"
 
 	"golang.org/x/mod/modfile"
@@ -415,7 +416,38 @@ func collectImportPaths(modPath, root string) (importPaths []string, _ error) {
 }
 
 func loadPackages(ctx context.Context, modPath, modRoot, loadDir string, goModData, goSumData []byte, pkgPaths []string) (pkgs []*packages.Package, diagnostics []string, err error) {
-	return nil, nil, nil
+	// Load packages.
+	// If packages fail to load, loadLocalModule may append a diagnostic
+	// explaining that replace and exclude directives in the main module's
+	// go.mod file are not applied here.
+	cfg := &packages.Config{
+		Mode:    packages.NeedName | packages.NeedTypes | packages.NeedImports | packages.NeedDeps,
+		Dir:     loadDir,
+		Context: ctx,
+	}
+	cfg.Env = copyEnv(ctx, cfg.Env)
+	if len(pkgPaths) > 0 {
+		pkgs, err = packages.Load(cfg, pkgPaths...)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
+	// Sort the returned packages by path.
+	// packages.Load makes no guarantee about the order of returned packages.
+	sort.Slice(pkgs, func(i, j int) bool {
+		return pkgs[i].PkgPath < pkgs[j].PkgPath
+	})
+
+	// Trim modRoot from file paths in errors.
+	prefix := modRoot + string(os.PathSeparator)
+	for _, pkg := range pkgs {
+		for i := range pkg.Errors {
+			pkg.Errors[i].Pos = strings.TrimPrefix(pkg.Errors[i].Pos, prefix)
+		}
+	}
+
+	return pkgs, diagnostics, nil
 }
 
 func loadDownloadedModule(ctx context.Context, version string) (m moduleInfo, err error) {
