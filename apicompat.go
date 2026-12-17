@@ -100,7 +100,7 @@ func runCheck(ctx context.Context, w io.Writer, dir string, args []string) (succ
 		return false, err
 	}
 
-	fmt.Println(report)
+	fmt.Fprint(w, report.String())
 	return report.isSuccessful(), nil
 }
 
@@ -741,6 +741,10 @@ func (r *report) addPackage(p packageReport) {
 	}
 }
 
+func (r *report) isSuccessful() bool {
+	return !r.haveIncompatibleChanges && !r.haveReleaseErrors
+}
+
 func constructReplaceExcludeDiagnostic(f *modfile.File) string {
 	if f == nil {
 		return ""
@@ -769,4 +773,93 @@ func packagesHaveErrors(pkgs []*packages.Package) bool {
 		}
 	}
 	return false
+}
+
+// String returns a human-readable report that lists errors, compatible changes,
+// and incompatible changes in each package, followed by a summary.
+func (r *report) String() string {
+	buf := &strings.Builder{}
+	for _, p := range r.packages {
+		buf.WriteString(p.String())
+	}
+
+	if len(r.release.diagnostics) > 0 {
+		buf.WriteString("# diagnostics\n")
+		for _, d := range r.release.diagnostics {
+			fmt.Fprintln(buf, d)
+		}
+		buf.WriteByte('\n')
+	}
+
+	buf.WriteString("# summary\n")
+	baseVersion := r.base.version
+	if r.base.modPath != r.release.modPath {
+		baseVersion = r.base.modPath + "@" + baseVersion
+	}
+	if r.base.versionInferred {
+		fmt.Fprintf(buf, "Inferred base version: %s\n", baseVersion)
+	} else {
+		fmt.Fprintf(buf, "Base version: %s\n", baseVersion)
+	}
+
+	if r.haveBaseErrors {
+		fmt.Fprintln(buf, "Errors were found in the base version. Some API changes may be omitted.")
+	}
+
+	switch {
+	case r.haveReleaseErrors:
+		fmt.Fprintln(buf, "Errors were found in the local version.")
+	case r.haveIncompatibleChanges:
+		fmt.Fprintln(buf, "Incompatible changes were found.")
+	default:
+		fmt.Fprintln(buf, "No incompatible changes.")
+	}
+
+	return buf.String()
+}
+
+func (p *packageReport) String() string {
+	if len(p.Changes) == 0 && len(p.baseErrors) == 0 && len(p.releaseErrors) == 0 {
+		return ""
+	}
+	buf := &strings.Builder{}
+	fmt.Fprintf(buf, "# %s\n", p.path)
+	if len(p.baseErrors) > 0 {
+		fmt.Fprintf(buf, "## errors in base version:\n")
+		for _, e := range p.baseErrors {
+			fmt.Fprintln(buf, e)
+		}
+		buf.WriteByte('\n')
+	}
+	if len(p.releaseErrors) > 0 {
+		fmt.Fprintf(buf, "## errors in local version:\n")
+		for _, e := range p.releaseErrors {
+			fmt.Fprintln(buf, e)
+		}
+		buf.WriteByte('\n')
+	}
+	if len(p.Changes) > 0 {
+		var compatible, incompatible []apidiff.Change
+		for _, c := range p.Changes {
+			if c.Compatible {
+				compatible = append(compatible, c)
+			} else {
+				incompatible = append(incompatible, c)
+			}
+		}
+		if len(incompatible) > 0 {
+			fmt.Fprintf(buf, "## incompatible changes\n")
+			for _, c := range incompatible {
+				fmt.Fprintln(buf, c.Message)
+			}
+		}
+		if len(compatible) > 0 {
+			fmt.Fprintf(buf, "## compatible changes\n")
+			for _, c := range compatible {
+				fmt.Fprintln(buf, c.Message)
+			}
+		}
+		buf.WriteByte('\n')
+	}
+	return buf.String()
 }
