@@ -668,6 +668,53 @@ type packagePair struct {
 }
 
 func zipPackages(baseModPath string, basePkgs []*packages.Package, releaseModPath string, releasePkgs []*packages.Package) []packagePair {
+	baseIndex, releaseIndex := 0, 0
+	var pairs []packagePair
+	for baseIndex < len(basePkgs) || releaseIndex < len(releasePkgs) {
+		var basePkg, releasePkg *packages.Package
+		var baseSuffix, releaseSuffix string
+		if baseIndex < len(basePkgs) {
+			basePkg = basePkgs[baseIndex]
+			baseSuffix, _ = trimPathPrefix(basePkg.PkgPath, baseModPath)
+		}
+		if releaseIndex < len(releasePkgs) {
+			releasePkg = releasePkgs[releaseIndex]
+			releaseSuffix, _ = trimPathPrefix(releasePkg.PkgPath, releaseModPath)
+		}
+
+		var pair packagePair
+		if basePkg != nil && (releasePkg == nil || baseSuffix < releaseSuffix) {
+			// Package removed
+			pair = packagePair{basePkg, nil}
+			baseIndex++
+		} else if releasePkg != nil && (basePkg == nil || releaseSuffix < baseSuffix) {
+			// Package added
+			pair = packagePair{nil, releasePkg}
+			releaseIndex++
+		} else {
+			// Matched packages.
+			pair = packagePair{basePkg, releasePkg}
+			baseIndex++
+			releaseIndex++
+		}
+		pairs = append(pairs, pair)
+	}
+	return pairs
+}
+
+// trimPathPrefix returns p without prefix, matching only on path-element
+// boundaries. It reports whether p is under prefix; if not, it returns p unchanged.
+func trimPathPrefix(p, prefix string) (string, bool) {
+	if prefix == "" {
+		return p, true
+	}
+	if p == prefix {
+		return "", true
+	}
+	if rest, ok := strings.CutPrefix(p, prefix+"/"); ok {
+		return rest, true
+	}
+	return p, false
 }
 
 func (r *report) addPackage(p packageReport) {
