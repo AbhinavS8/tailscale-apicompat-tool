@@ -32,8 +32,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	ctx := context.WithValue(context.Background(), "env", append(os.Environ(), "GO111MODULE=on"))
-	success, err := runCheck(ctx, os.Stdout, wd, os.Args[1:])
+	success, err := runCheck(context.Background(), os.Stdout, wd, os.Args[1:])
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -50,7 +49,6 @@ type moduleInfo struct {
 	versionInferred bool
 
 	goModData []byte        // content of go.mod
-	goSumData []byte        // content of go.sum
 	goModFile *modfile.File // parsed go.mod file
 
 	diagnostics []string            // problems not related to loading specific packages
@@ -71,13 +69,19 @@ type report struct {
 
 func runCheck(ctx context.Context, w io.Writer, dir string, args []string) (success bool, err error) {
 
-	fs := flag.NewFlagSet("apicompat", flag.ExitOnError)
+	fs := flag.NewFlagSet("apicompat", flag.ContinueOnError)
 
 	var baseVersion string
 	fs.StringVar(&baseVersion, "base", "", "previous version to compare with")
 
 	if err := fs.Parse(args); err != nil {
 		return false, err
+	}
+	if fs.NArg() > 0 {
+		return false, fmt.Errorf("usage: apicompat [-base=version]: no arguments allowed")
+	}
+	if baseVersion != "" && baseVersion != module.CanonicalVersion(baseVersion) {
+		return false, fmt.Errorf("-base %q must be a canonical version like v1.2.3", baseVersion)
 	}
 
 	modRoot, err := findModuleRoot(dir)
@@ -239,6 +243,15 @@ func prepareLoadDir(ctx context.Context, modFile *modfile.File, modPath, modRoot
 		}
 	}()
 
+	if module.Check(modPath, version) != nil {
+		// The local module has no version: use a fake one that matches the
+		// module's major version suffix.
+		version = "v0.0.0-apicompat"
+		if _, pathMajor, _ := module.SplitPathVersion(modPath); pathMajor != "" {
+			version = pathMajor[1:] + ".0.0-apicompat"
+		}
+	}
+
 	dir, err = os.MkdirTemp("", "apicompat-load")
 	if err != nil {
 		return "", nil, nil, nil, nil, err
@@ -291,8 +304,7 @@ func prepareLoadDir(ctx context.Context, modFile *modfile.File, modPath, modRoot
 	}
 
 	// Add missing requirements.
-	cmd := exec.CommandContext(ctx, "go", "get", "-d", ".")
-	cmd.Env = copyEnv(ctx, cmd.Env)
+	cmd := exec.CommandContext(ctx, "go", "get", ".")
 	cmd.Dir = dir
 	if _, err := cmd.Output(); err != nil {
 		return "", nil, nil, nil, nil, fmt.Errorf("looking for missing dependencies: %w", cleanCmdError(err))
@@ -371,16 +383,6 @@ func prepareLoadDir(ctx context.Context, modFile *modfile.File, modPath, modRoot
 	return dir, goModData, goSumData, imps, diagnostics, nil
 }
 
-func copyEnv(ctx context.Context, current []string) []string {
-	env, ok := ctx.Value("env").([]string)
-	if !ok {
-		return current
-	}
-	clone := make([]string, len(env))
-	copy(clone, env)
-	return clone
-}
-
 func cleanCmdError(err error) error {
 	if xerr, ok := err.(*exec.ExitError); ok {
 		if stderr := strings.TrimSpace(string(xerr.Stderr)); stderr != "" {
@@ -444,7 +446,6 @@ func loadPackages(ctx context.Context, modPath, modRoot, loadDir string, goModDa
 		Dir:     loadDir,
 		Context: ctx,
 	}
-	cfg.Env = copyEnv(ctx, cfg.Env)
 	if len(pkgPaths) > 0 {
 		pkgs, err = packages.Load(cfg, pkgPaths...)
 		if err != nil {
@@ -476,22 +477,20 @@ func loadDownloadedModule(ctx context.Context, modPath, version string) (m modul
 	}
 
 	if version == "" {
-		// Unspecified version: use the highest version below max.
+		// Unspecified version: use the latest release.
 		m.versionInferred = true
 		if m.version, err = getBaseVersion(ctx, modPath); err != nil {
 			return moduleInfo{}, err
 		}
-		if m.version == "none" {
-			return m, nil
-		}
 	} else {
+		// _, pathMajor, _ := module.SplitPathVersion(modPath)
+		// if err := module.CheckPathMajor(version, pathMajor); err != nil {
+		// 	return moduleInfo{}, fmt.Errorf("base version %s does not belong to module %s: %w", version, modPath, err)
+		// }
 		m.version = version
 	}
 
 	// Download the module into the cache and load the mod file.
-	// Note that goModPath is $GOMODCACHE/cache/download/$modPath/@v/$version.mod,
-	// which is not inside modRoot. This is what the go command uses. Even if
-	// the module didn't have a go.mod file, one will be synthesized there.
 	v := module.Version{Path: modPath, Version: m.version}
 	if m.modRoot, m.goModPath, err = downloadModule(ctx, v); err != nil {
 		return moduleInfo{}, err
@@ -514,7 +513,7 @@ func loadDownloadedModule(ctx context.Context, modPath, version string) (m modul
 	}
 	defer func() {
 		if rerr := os.RemoveAll(tmpLoadDir); err == nil && rerr != nil {
-			err = fmt.Errorf("removing temporary load directory: %v", err)
+			err = fmt.Errorf("removing temporary load directory: %v", rerr)
 		}
 	}()
 
@@ -528,14 +527,13 @@ func loadDownloadedModule(ctx context.Context, modPath, version string) (m modul
 func getBaseVersion(ctx context.Context, modPath string) (baseVersion string, err error) {
 	// use @latest
 	cmd := exec.CommandContext(ctx, "go", "list", "-m", "-f", "{{.Version}}", modPath+"@latest")
-	cmd.Env = copyEnv(ctx, cmd.Env)
 	cmd.Dir = os.TempDir() // run outside the repo so a local go.mod doesn't affect the query
 
 	out, err := cmd.Output()
 	if err != nil {
 		var xerr *exec.ExitError
 		if errors.As(err, &xerr) && strings.Contains(string(xerr.Stderr), "no matching versions") {
-			return "none", nil
+			return "", fmt.Errorf("no released version of %s found; pass -base=vX.Y.Z", modPath)
 		}
 		return "", cleanCmdError(err)
 	}
@@ -552,7 +550,6 @@ func downloadModule(ctx context.Context, m module.Version) (modRoot, goModPath s
 	}
 	defer os.Remove(tmpDir)
 	cmd := exec.CommandContext(ctx, "go", "mod", "download", "-json", "--", m.Path+"@"+m.Version)
-	cmd.Env = copyEnv(ctx, cmd.Env)
 	cmd.Dir = tmpDir
 	out, err := cmd.Output()
 	var xerr *exec.ExitError
@@ -626,8 +623,6 @@ func makeReleaseReport(ctx context.Context, base, release moduleInfo) (report, e
 					releaseErrors: releasePkg.Errors,
 				}
 				if !internal {
-					// If we aren't comparing against a base version, don't say
-					// "package added". Only report packages with errors.
 					pr.Report = apidiff.Report{
 						Changes: []apidiff.Change{{
 							Message:    "package added",
@@ -724,7 +719,7 @@ func (r *report) addPackage(p packageReport) {
 		// Only count compatible and incompatible changes if there were no errors.
 		// When there are errors, definitions may be missing, and fixes may appear
 		// incompatible when they are not. Changes will still be reported, but
-		// they won't affect version validation or suggestions.
+		// they won't affect the exit status.
 		for _, c := range p.Changes {
 			if !c.Compatible && len(p.releaseErrors) == 0 {
 				r.haveIncompatibleChanges = true
