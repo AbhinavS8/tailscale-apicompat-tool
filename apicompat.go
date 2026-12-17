@@ -510,7 +510,19 @@ func loadDownloadedModule(ctx context.Context, modPath, version string) (m modul
 
 func getBaseVersion(ctx context.Context, modPath string) (baseVersion string, err error) {
 	// use @latest
+	cmd := exec.CommandContext(ctx, "go", "list", "-m", "-f", "{{.Version}}", modPath+"@latest")
+	cmd.Env = copyEnv(ctx, cmd.Env)
+	cmd.Dir = os.TempDir() // run outside the repo so a local go.mod doesn't affect the query
 
+	out, err := cmd.Output()
+	if err != nil {
+		var xerr *exec.ExitError
+		if errors.As(err, &xerr) && strings.Contains(string(xerr.Stderr), "no matching versions") {
+			return "none", nil
+		}
+		return "", cleanCmdError(err)
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 // downloadModule downloads a specific version of a module to the
