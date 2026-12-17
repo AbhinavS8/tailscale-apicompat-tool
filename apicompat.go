@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,9 +16,9 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
-	"encoding/json"
 	"strings"
 
+	"golang.org/x/exp/apidiff"
 	"golang.org/x/mod/modfile"
 	"golang.org/x/mod/module"
 	"golang.org/x/mod/zip"
@@ -58,6 +59,8 @@ type moduleInfo struct {
 }
 
 type report struct {
+	base    moduleInfo
+	release moduleInfo
 }
 
 func runCheck(ctx context.Context, w io.Writer, dir string, args []string) (success bool, err error) {
@@ -576,5 +579,96 @@ func downloadModule(ctx context.Context, m module.Version) (modRoot, goModPath s
 }
 
 func makeReleaseReport(ctx context.Context, base, release moduleInfo) (report, error) {
-	return report{}, nil
+
+	isInternal := func(modPath, pkgPath string) bool {
+		// if !hasPathPrefix(pkgPath, modPath) {
+		// 	panic(fmt.Sprintf("package %s not in module %s", pkgPath, modPath))
+		// }
+		for pkgPath != modPath && pkgPath != "." {
+			if path.Base(pkgPath) == "internal" {
+				return true
+			}
+			pkgPath = path.Dir(pkgPath)
+		}
+		return false
+	}
+	r := report{
+		base:    base,
+		release: release,
+	}
+	for _, pair := range zipPackages(base.modPath, base.pkgs, release.modPath, release.pkgs) {
+		basePkg, releasePkg := pair.base, pair.release
+		switch {
+		case releasePkg == nil:
+			// Package removed
+			if internal := isInternal(base.modPath, basePkg.PkgPath); !internal || len(basePkg.Errors) > 0 {
+				pr := packageReport{
+					path:       basePkg.PkgPath,
+					baseErrors: basePkg.Errors,
+				}
+				if !internal {
+					pr.Report = apidiff.Report{
+						Changes: []apidiff.Change{{
+							Message:    "package removed",
+							Compatible: false,
+						}},
+					}
+				}
+				r.addPackage(pr)
+			}
+
+		case basePkg == nil:
+			// Package added
+			if internal := isInternal(release.modPath, releasePkg.PkgPath); !internal || len(releasePkg.Errors) > 0 {
+				pr := packageReport{
+					path:          releasePkg.PkgPath,
+					releaseErrors: releasePkg.Errors,
+				}
+				if !internal {
+					// If we aren't comparing against a base version, don't say
+					// "package added". Only report packages with errors.
+					pr.Report = apidiff.Report{
+						Changes: []apidiff.Change{{
+							Message:    "package added",
+							Compatible: true,
+						}},
+					}
+				}
+				r.addPackage(pr)
+			}
+
+		default:
+			// Matched packages
+			// Both packages are internal or neither; we only consider path components
+			// after the module path.
+			internal := isInternal(release.modPath, releasePkg.PkgPath)
+			if !internal && basePkg.Name != "main" && releasePkg.Name != "main" {
+				pr := packageReport{
+					path:          basePkg.PkgPath,
+					baseErrors:    basePkg.Errors,
+					releaseErrors: releasePkg.Errors,
+					Report:        apidiff.Changes(basePkg.Types, releasePkg.Types),
+				}
+				r.addPackage(pr)
+			}
+		}
+	}
+
+	return r, nil
+}
+
+type packageReport struct {
+	apidiff.Report
+	path                      string
+	baseErrors, releaseErrors []packages.Error
+}
+
+type packagePair struct {
+	base, release *packages.Package
+}
+
+func zipPackages(baseModPath string, basePkgs []*packages.Package, releaseModPath string, releasePkgs []*packages.Package) []packagePair {
+}
+
+func (r *report) addPackage(p packageReport) {
 }
