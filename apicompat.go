@@ -12,6 +12,8 @@ import (
 	"os"
 	"strings"
 	"os/exec"
+	"go/build"
+	"path"
 	"path/filepath"
 
 	"golang.org/x/mod/modfile"
@@ -369,7 +371,47 @@ func cleanCmdError(err error) error {
 }
 
 func collectImportPaths(modPath, root string) (importPaths []string, _ error) {
-	return nil,nil
+	err := filepath.Walk(root, func(walkPath string, fi os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+
+		// Avoid .foo, _foo, and testdata subdirectory trees.
+		if !fi.IsDir() {
+			return nil
+		}
+		if walkPath != root {
+			base := filepath.Base(walkPath)
+			if strings.HasPrefix(base, ".") || strings.HasPrefix(base, "_") || base == "testdata" || base == "internal" {
+				return filepath.SkipDir
+			}
+		}
+
+		p, err := build.Default.ImportDir(walkPath, 0)
+		if err != nil {
+			if nogoErr := (*build.NoGoError)(nil); errors.As(err, &nogoErr) {
+				// No .go files found in directory. That's ok, we'll keep
+				// searching.
+				return nil
+			}
+			return err
+		}
+
+		// Construct the import path.
+		rel, err := filepath.Rel(root, p.Dir)
+		if err != nil {
+			return err
+		}
+		importPath := path.Join(modPath, filepath.ToSlash(rel))
+		importPaths = append(importPaths, importPath)
+
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("listing packages in %s: %v", root, err)
+	}
+
+	return importPaths, nil
 }
 
 func loadPackages(ctx context.Context, modPath, modRoot, loadDir string, goModData, goSumData []byte, pkgPaths []string) (pkgs []*packages.Package, diagnostics []string, err error) {
