@@ -382,10 +382,13 @@ func makeReleaseReport(base, release moduleInfo) report {
 		basePkg, releasePkg := pair.base, pair.release
 		switch {
 		case releasePkg == nil:
+			// Deleting a whole stable package is how it is retired on purpose
+			// (say v1 replaced by v2), so it is reported but doesn't fail.
+			// Removing only the marker is still a break; see below.
 			r.addPackage(packageReport{
 				path:       basePkg.PkgPath,
 				baseErrors: basePkg.Errors,
-				Report:     apidiff.Report{Changes: []apidiff.Change{{Message: "package removed"}}},
+				Report:     apidiff.Report{Changes: []apidiff.Change{{Message: "package deleted; no longer checked", Compatible: true}}},
 			})
 
 		case basePkg == nil:

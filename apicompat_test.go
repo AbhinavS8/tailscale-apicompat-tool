@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/packages"
@@ -76,5 +77,17 @@ func TestNoLongerMarked(t *testing.T) {
 	release.pkgPaths["a"] = true
 	if r := makeReleaseReport(base, release); !r.isSuccessful() {
 		t.Errorf("unchanged marked package should pass; report:\n%s", r.String())
+	}
+}
+
+func TestDeletedPackage(t *testing.T) {
+	base := moduleInfo{modPath: "example.com/m", pkgPaths: map[string]bool{"a": true}, pkgs: []*packages.Package{
+		{PkgPath: "example.com/m/a", Name: "a", Types: types.NewPackage("example.com/m/a", "a")},
+	}}
+	release := moduleInfo{modPath: "example.com/m", pkgPaths: map[string]bool{}}
+
+	r := makeReleaseReport(base, release)
+	if !r.isSuccessful() || !strings.Contains(r.String(), "package deleted") {
+		t.Errorf("deleting a marked package should pass with a note; report:\n%s", r.String())
 	}
 }
