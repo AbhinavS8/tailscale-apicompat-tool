@@ -9,6 +9,8 @@ import (
 	"flag"
 	"fmt"
 	"go/build"
+	"go/parser"
+	"go/token"
 	"io"
 	"log"
 	"os"
@@ -23,6 +25,10 @@ import (
 	"golang.org/x/mod/module"
 	"golang.org/x/tools/go/packages"
 )
+
+// stableDirective marks a package whose API and JSON encoding are checked.
+// It goes in the comment block directly above the package clause.
+const stableDirective = "//apicompat:stable"
 
 func main() {
 	log.SetFlags(0)
@@ -49,6 +55,10 @@ type moduleInfo struct {
 
 	goModData []byte        // content of go.mod
 	goModFile *modfile.File // parsed go.mod file
+
+	// pkgPaths maps each importable package, by its path relative to modPath
+	// ("" for the module root), to whether it is marked stableDirective.
+	pkgPaths map[string]bool
 
 	diagnostics []string            // problems not related to loading specific packages
 	pkgs        []*packages.Package // loaded packages with type information
@@ -88,13 +98,34 @@ func runCheck(ctx context.Context, w io.Writer, dir string, args []string) (succ
 		return false, err
 	}
 
-	release, err := loadLocalModule(ctx, modRoot)
+	release, err := prepareLocalModule(modRoot)
 	if err != nil {
 		return false, err
 	}
 
-	base, err := loadDownloadedModule(ctx, release.modPath, baseVersion)
+	base, err := prepareDownloadedModule(ctx, release.modPath, baseVersion)
 	if err != nil {
+		return false, err
+	}
+
+	// Check a package if it is marked on either side: removing the marker
+	// is itself a break, so the base's markers count too.
+	check := make(map[string]bool)
+	for _, m := range []moduleInfo{base, release} {
+		for rel, stable := range m.pkgPaths {
+			if stable {
+				check[rel] = true
+			}
+		}
+	}
+	if len(check) == 0 {
+		fmt.Fprintf(w, "no packages marked %s; nothing to check\n", stableDirective)
+		return true, nil
+	}
+	if err := loadModulePackages(ctx, &release, check); err != nil {
+		return false, err
+	}
+	if err := loadModulePackages(ctx, &base, check); err != nil {
 		return false, err
 	}
 
@@ -122,7 +153,9 @@ func findModuleRoot(dir string) (string, error) {
 	return "", fmt.Errorf("%s: cannot find go.mod file", dir)
 }
 
-func loadLocalModule(ctx context.Context, modRoot string) (m moduleInfo, err error) {
+// prepareLocalModule reads the module in the working tree at modRoot and
+// collects its packages. Packages are type-checked later by loadModulePackages.
+func prepareLocalModule(modRoot string) (m moduleInfo, err error) {
 
 	m = moduleInfo{
 		modRoot:   modRoot,
@@ -149,16 +182,9 @@ func loadLocalModule(ctx context.Context, modRoot string) (m moduleInfo, err err
 		m.diagnostics = append(m.diagnostics, "go.mod: go directive is missing")
 	}
 
-	// Load the working tree in place, as the main module, so uncommitted
-	// changes are included and the repo's own go.mod applies.
-	pkgPaths, err := collectImportPaths(m.modPath, m.modRoot)
-	if err != nil {
+	if m.pkgPaths, err = collectImportPaths(m.modRoot); err != nil {
 		return moduleInfo{}, err
 	}
-	if m.pkgs, err = loadPackages(ctx, m.modRoot, pkgPaths); err != nil {
-		return moduleInfo{}, err
-	}
-
 	return m, nil
 }
 
@@ -171,7 +197,13 @@ func cleanCmdError(err error) error {
 	return err
 }
 
-func collectImportPaths(modPath, root string) (importPaths []string, _ error) {
+// collectImportPaths walks the module rooted at root and returns every
+// importable package, keyed by its slash-separated path relative to root,
+// mapped to whether it is marked stableDirective. Packages are found for the
+// host's GOOS and GOARCH, so a marker in a file with build constraints may
+// be missed.
+func collectImportPaths(root string) (map[string]bool, error) {
+	pkgPaths := make(map[string]bool)
 	err := filepath.Walk(root, func(walkPath string, fi os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -202,21 +234,59 @@ func collectImportPaths(modPath, root string) (importPaths []string, _ error) {
 			return err
 		}
 
-		// Construct the import path.
 		rel, err := filepath.Rel(root, p.Dir)
 		if err != nil {
 			return err
 		}
-		importPath := path.Join(modPath, filepath.ToSlash(rel))
-		importPaths = append(importPaths, importPath)
-
+		if rel == "." {
+			rel = "" // the module root, as trimPathPrefix names it
+		}
+		stable, err := hasStableDirective(p.Dir, p.GoFiles)
+		if err != nil {
+			return err
+		}
+		pkgPaths[filepath.ToSlash(rel)] = stable
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("listing packages in %s: %v", root, err)
 	}
+	return pkgPaths, nil
+}
 
-	return importPaths, nil
+// hasStableDirective reports whether any of files in dir has stableDirective
+// in the comment block directly above its package clause. Only the package
+// clause is parsed, so this is cheap.
+func hasStableDirective(dir string, files []string) (bool, error) {
+	fset := token.NewFileSet()
+	for _, name := range files {
+		f, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, parser.PackageClauseOnly|parser.ParseComments)
+		if err != nil {
+			return false, err
+		}
+		if f.Doc == nil {
+			continue
+		}
+		for _, c := range f.Doc.List {
+			if c.Text == stableDirective {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// loadModulePackages type-checks the packages of m whose relative paths are
+// in check, and stores them in m.pkgs.
+func loadModulePackages(ctx context.Context, m *moduleInfo, check map[string]bool) (err error) {
+	var pkgPaths []string
+	for rel := range check {
+		if _, ok := m.pkgPaths[rel]; ok {
+			pkgPaths = append(pkgPaths, path.Join(m.modPath, rel))
+		}
+	}
+	m.pkgs, err = loadPackages(ctx, m.modRoot, pkgPaths)
+	return err
 }
 
 // loadPackages type-checks pkgPaths with modRoot as the main module and
@@ -252,7 +322,10 @@ func loadPackages(ctx context.Context, modRoot string, pkgPaths []string) (pkgs 
 	return pkgs, nil
 }
 
-func loadDownloadedModule(ctx context.Context, modPath, version string) (m moduleInfo, err error) {
+// prepareDownloadedModule downloads version of modPath (the latest release if
+// version is "") and collects its packages. Packages are type-checked later by
+// loadModulePackages.
+func prepareDownloadedModule(ctx context.Context, modPath, version string) (m moduleInfo, err error) {
 	m = moduleInfo{modPath: modPath}
 	if err := module.CheckPath(modPath); err != nil {
 		return moduleInfo{}, err
@@ -288,16 +361,11 @@ func loadDownloadedModule(ctx context.Context, modPath, version string) (m modul
 	}
 	m.modPath = m.goModFile.Module.Mod.Path
 
-	// Load packages in place from the module cache. The directory is
+	// Packages are loaded in place from the module cache. The directory is
 	// read-only, which is fine: a tidy go.mod and go.sum need no writes.
-	pkgPaths, err := collectImportPaths(m.modPath, m.modRoot)
-	if err != nil {
+	if m.pkgPaths, err = collectImportPaths(m.modRoot); err != nil {
 		return moduleInfo{}, err
 	}
-	if m.pkgs, err = loadPackages(ctx, m.modRoot, pkgPaths); err != nil {
-		return moduleInfo{}, err
-	}
-
 	return m, nil
 }
 
@@ -416,11 +484,17 @@ func makeReleaseReport(ctx context.Context, base, release moduleInfo) (report, e
 			// after the module path.
 			internal := isInternal(release.modPath, releasePkg.PkgPath)
 			if !internal && basePkg.Name != "main" && releasePkg.Name != "main" {
+				var changes []apidiff.Change
+				rel, _ := trimPathPrefix(basePkg.PkgPath, base.modPath)
+				if base.pkgPaths[rel] && !release.pkgPaths[rel] {
+					changes = append(changes, apidiff.Change{Message: "package no longer marked " + stableDirective})
+				}
+				changes = append(changes, apidiff.Changes(basePkg.Types, releasePkg.Types).Changes...)
 				pr := packageReport{
 					path:          basePkg.PkgPath,
 					baseErrors:    basePkg.Errors,
 					releaseErrors: releasePkg.Errors,
-					Report:        apidiff.Changes(basePkg.Types, releasePkg.Types),
+					Report:        apidiff.Report{Changes: changes},
 				}
 				r.addPackage(pr)
 			}
