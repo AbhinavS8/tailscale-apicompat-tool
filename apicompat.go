@@ -1,5 +1,3 @@
-//core logic
-
 package main
 
 import (
@@ -47,22 +45,16 @@ func main() {
 }
 
 type moduleInfo struct {
-	modRoot         string
-	goModPath       string
-	modPath         string
-	version         string
-	versionInferred bool
-
-	goModData []byte        // content of go.mod
-	goModFile *modfile.File // parsed go.mod file
+	modRoot         string // module root directory
+	modPath         string // module path, like "tailscale.com"
+	version         string // base version; "" for the local module
+	versionInferred bool   // the base version was picked, not given with -base
 
 	// pkgPaths maps each importable package, by its path relative to modPath
 	// ("" for the module root), to whether it is marked stableDirective.
 	pkgPaths map[string]bool
 
-	diagnostics []string            // problems not related to loading specific packages
-	pkgs        []*packages.Package // loaded packages with type information
-
+	pkgs []*packages.Package // loaded packages with type information
 }
 
 type report struct {
@@ -70,7 +62,6 @@ type report struct {
 	release moduleInfo
 
 	packages                []packageReport
-	haveCompatibleChanges   bool
 	haveIncompatibleChanges bool
 	haveBaseErrors          bool
 	haveReleaseErrors       bool
@@ -129,11 +120,7 @@ func runCheck(ctx context.Context, w io.Writer, dir string, args []string) (succ
 		return false, err
 	}
 
-	report, err := makeReleaseReport(ctx, base, release)
-	if err != nil {
-		return false, err
-	}
-
+	report := makeReleaseReport(base, release)
 	fmt.Fprint(w, report.String())
 	return report.isSuccessful(), nil
 }
@@ -156,32 +143,18 @@ func findModuleRoot(dir string) (string, error) {
 // prepareLocalModule reads the module in the working tree at modRoot and
 // collects its packages. Packages are type-checked later by loadModulePackages.
 func prepareLocalModule(modRoot string) (m moduleInfo, err error) {
-
-	m = moduleInfo{
-		modRoot:   modRoot,
-		goModPath: filepath.Join(modRoot, "go.mod"),
-	}
-
-	m.goModData, err = os.ReadFile(m.goModPath)
+	m = moduleInfo{modRoot: modRoot}
+	goModPath := filepath.Join(modRoot, "go.mod")
+	data, err := os.ReadFile(goModPath)
 	if err != nil {
 		return moduleInfo{}, err
 	}
-	m.goModFile, err = modfile.ParseLax(m.goModPath, m.goModData, nil)
-	if err != nil {
-		return moduleInfo{}, err
+	if m.modPath = modfile.ModulePath(data); m.modPath == "" {
+		return moduleInfo{}, fmt.Errorf("%s: module directive is missing", goModPath)
 	}
-	if m.goModFile.Module == nil {
-		return moduleInfo{}, fmt.Errorf("%s: module directive is missing", m.goModPath)
-	}
-	m.modPath = m.goModFile.Module.Mod.Path
 	if err := module.CheckPath(m.modPath); err != nil {
 		return moduleInfo{}, err
 	}
-
-	if m.goModFile.Go == nil {
-		m.diagnostics = append(m.diagnostics, "go.mod: go directive is missing")
-	}
-
 	if m.pkgPaths, err = collectImportPaths(m.modRoot); err != nil {
 		return moduleInfo{}, err
 	}
@@ -326,11 +299,7 @@ func loadPackages(ctx context.Context, modRoot string, pkgPaths []string) (pkgs 
 // version is "") and collects its packages. Packages are type-checked later by
 // loadModulePackages.
 func prepareDownloadedModule(ctx context.Context, modPath, version string) (m moduleInfo, err error) {
-	m = moduleInfo{modPath: modPath}
-	if err := module.CheckPath(modPath); err != nil {
-		return moduleInfo{}, err
-	}
-
+	m = moduleInfo{modPath: modPath} // already checked by prepareLocalModule
 	if version == "" {
 		// Unspecified version: use the latest release.
 		m.versionInferred = true
@@ -345,21 +314,9 @@ func prepareDownloadedModule(ctx context.Context, modPath, version string) (m mo
 		m.version = version
 	}
 
-	// Download the module into the cache and load the mod file.
-	v := module.Version{Path: modPath, Version: m.version}
-	if m.modRoot, m.goModPath, err = downloadModule(ctx, v); err != nil {
+	if m.modRoot, err = downloadModule(ctx, module.Version{Path: modPath, Version: m.version}); err != nil {
 		return moduleInfo{}, err
 	}
-	if m.goModData, err = os.ReadFile(m.goModPath); err != nil {
-		return moduleInfo{}, err
-	}
-	if m.goModFile, err = modfile.ParseLax(m.goModPath, m.goModData, nil); err != nil {
-		return moduleInfo{}, err
-	}
-	if m.goModFile.Module == nil {
-		return moduleInfo{}, fmt.Errorf("%s: missing module directive", m.goModPath)
-	}
-	m.modPath = m.goModFile.Module.Mod.Path
 
 	// Packages are loaded in place from the module cache. The directory is
 	// read-only, which is fine: a tidy go.mod and go.sum need no writes.
@@ -387,125 +344,79 @@ func getBaseVersion(ctx context.Context, modPath string) (baseVersion string, er
 
 // downloadModule downloads a specific version of a module to the
 // module cache using 'go mod download'.
-func downloadModule(ctx context.Context, m module.Version) (modRoot, goModPath string, err error) {
-
-	tmpDir, err := os.MkdirTemp("", "apicompat-download")
-	if err != nil {
-		return "", "", err
-	}
-	defer os.Remove(tmpDir)
+func downloadModule(ctx context.Context, m module.Version) (modRoot string, err error) {
 	cmd := exec.CommandContext(ctx, "go", "mod", "download", "-json", "--", m.Path+"@"+m.Version)
-	cmd.Dir = tmpDir
+	cmd.Dir = os.TempDir() // run outside the repo so a local go.mod doesn't affect it
 	out, err := cmd.Output()
 	var xerr *exec.ExitError
 	if err != nil {
 		var ok bool
 		if xerr, ok = err.(*exec.ExitError); !ok {
-			return "", "", err
+			return "", err
 		}
 	}
 
 	// If 'go mod download' exited unsuccessfully but printed well-formed JSON
 	// with an error, return that error.
-	parsed := struct{ Dir, GoMod, Error string }{}
+	parsed := struct{ Dir, Error string }{}
 	if jsonErr := json.Unmarshal(out, &parsed); jsonErr != nil {
 		if xerr != nil {
-			return "", "", cleanCmdError(xerr)
+			return "", cleanCmdError(xerr)
 		}
-		return "", "", jsonErr
+		return "", jsonErr
 	}
 	if parsed.Error != "" {
-		return "", "", errors.New(parsed.Error)
+		return "", errors.New(parsed.Error)
 	}
 	if xerr != nil {
-		return "", "", cleanCmdError(xerr)
+		return "", cleanCmdError(xerr)
 	}
-	return parsed.Dir, parsed.GoMod, nil
+	return parsed.Dir, nil
 }
 
-func makeReleaseReport(ctx context.Context, base, release moduleInfo) (report, error) {
-
-	isInternal := func(modPath, pkgPath string) bool {
-
-		for pkgPath != modPath && pkgPath != "." {
-			if path.Base(pkgPath) == "internal" {
-				return true
-			}
-			pkgPath = path.Dir(pkgPath)
-		}
-		return false
-	}
-	r := report{
-		base:    base,
-		release: release,
-	}
+// makeReleaseReport pairs the loaded packages of base and release by path and
+// reports the API and JSON changes in each.
+func makeReleaseReport(base, release moduleInfo) report {
+	r := report{base: base, release: release}
 	for _, pair := range zipPackages(base.modPath, base.pkgs, release.modPath, release.pkgs) {
 		basePkg, releasePkg := pair.base, pair.release
 		switch {
 		case releasePkg == nil:
-			// Package removed
-			if internal := isInternal(base.modPath, basePkg.PkgPath); !internal || len(basePkg.Errors) > 0 {
-				pr := packageReport{
-					path:       basePkg.PkgPath,
-					baseErrors: basePkg.Errors,
-				}
-				if !internal {
-					pr.Report = apidiff.Report{
-						Changes: []apidiff.Change{{
-							Message:    "package removed",
-							Compatible: false,
-						}},
-					}
-				}
-				r.addPackage(pr)
-			}
+			r.addPackage(packageReport{
+				path:       basePkg.PkgPath,
+				baseErrors: basePkg.Errors,
+				Report:     apidiff.Report{Changes: []apidiff.Change{{Message: "package removed"}}},
+			})
 
 		case basePkg == nil:
-			// Package added
-			if internal := isInternal(release.modPath, releasePkg.PkgPath); !internal || len(releasePkg.Errors) > 0 {
-				pr := packageReport{
-					path:          releasePkg.PkgPath,
-					releaseErrors: releasePkg.Errors,
-				}
-				if !internal {
-					pr.Report = apidiff.Report{
-						Changes: []apidiff.Change{{
-							Message:    "package added",
-							Compatible: true,
-						}},
-					}
-				}
-				r.addPackage(pr)
-			}
+			r.addPackage(packageReport{
+				path:          releasePkg.PkgPath,
+				releaseErrors: releasePkg.Errors,
+				Report:        apidiff.Report{Changes: []apidiff.Change{{Message: "package added", Compatible: true}}},
+			})
 
-		default:
-			// Matched packages
-			// Both packages are internal or neither; we only consider path components
-			// after the module path.
-			internal := isInternal(release.modPath, releasePkg.PkgPath)
-			if !internal && basePkg.Name != "main" && releasePkg.Name != "main" {
-				var changes []apidiff.Change
-				rel, _ := trimPathPrefix(basePkg.PkgPath, base.modPath)
-				if base.pkgPaths[rel] && !release.pkgPaths[rel] {
-					changes = append(changes, apidiff.Change{Message: "package no longer marked " + stableDirective})
-				}
-				changes = append(changes, apidiff.Changes(basePkg.Types, releasePkg.Types).Changes...)
-				pr := packageReport{
-					path:          basePkg.PkgPath,
-					baseErrors:    basePkg.Errors,
-					releaseErrors: releasePkg.Errors,
-					Report:        apidiff.Report{Changes: changes},
-				}
-				r.addPackage(pr)
+		case basePkg.Name != "main" && releasePkg.Name != "main":
+			var changes []apidiff.Change
+			rel := trimPathPrefix(basePkg.PkgPath, base.modPath)
+			if base.pkgPaths[rel] && !release.pkgPaths[rel] {
+				changes = append(changes, apidiff.Change{Message: "package no longer marked " + stableDirective})
 			}
+			changes = append(changes, apidiff.Changes(basePkg.Types, releasePkg.Types).Changes...)
+			r.addPackage(packageReport{
+				path:          basePkg.PkgPath,
+				baseErrors:    basePkg.Errors,
+				releaseErrors: releasePkg.Errors,
+				Report:        apidiff.Report{Changes: changes},
+				json:          jsonChanges(basePkg.Types, releasePkg.Types),
+			})
 		}
 	}
-
-	return r, nil
+	return r
 }
 
 type packageReport struct {
-	apidiff.Report
+	apidiff.Report                       // Go API changes
+	json                      jsonReport // JSON encoding changes
 	path                      string
 	baseErrors, releaseErrors []packages.Error
 }
@@ -522,11 +433,11 @@ func zipPackages(baseModPath string, basePkgs []*packages.Package, releaseModPat
 		var baseSuffix, releaseSuffix string
 		if baseIndex < len(basePkgs) {
 			basePkg = basePkgs[baseIndex]
-			baseSuffix, _ = trimPathPrefix(basePkg.PkgPath, baseModPath)
+			baseSuffix = trimPathPrefix(basePkg.PkgPath, baseModPath)
 		}
 		if releaseIndex < len(releasePkgs) {
 			releasePkg = releasePkgs[releaseIndex]
-			releaseSuffix, _ = trimPathPrefix(releasePkg.PkgPath, releaseModPath)
+			releaseSuffix = trimPathPrefix(releasePkg.PkgPath, releaseModPath)
 		}
 
 		var pair packagePair
@@ -550,18 +461,15 @@ func zipPackages(baseModPath string, basePkgs []*packages.Package, releaseModPat
 }
 
 // trimPathPrefix returns p without prefix, matching only on path-element
-// boundaries. It reports whether p is under prefix; if not, it returns p unchanged.
-func trimPathPrefix(p, prefix string) (string, bool) {
-	if prefix == "" {
-		return p, true
-	}
+// boundaries. If p is not under prefix, it returns p unchanged.
+func trimPathPrefix(p, prefix string) string {
 	if p == prefix {
-		return "", true
+		return ""
 	}
 	if rest, ok := strings.CutPrefix(p, prefix+"/"); ok {
-		return rest, true
+		return rest
 	}
-	return p, false
+	return p
 }
 
 func (r *report) addPackage(p packageReport) {
@@ -572,11 +480,10 @@ func (r *report) addPackage(p packageReport) {
 		// incompatible when they are not. Changes will still be reported, but
 		// they won't affect the exit status.
 		for _, c := range p.Changes {
-			if !c.Compatible && len(p.releaseErrors) == 0 {
-				r.haveIncompatibleChanges = true
-			} else if c.Compatible && len(p.baseErrors) == 0 && len(p.releaseErrors) == 0 {
-				r.haveCompatibleChanges = true
-			}
+			r.haveIncompatibleChanges = r.haveIncompatibleChanges || !c.Compatible
+		}
+		for _, c := range p.json.Changes {
+			r.haveIncompatibleChanges = r.haveIncompatibleChanges || !c.Compatible
 		}
 	}
 	if len(p.baseErrors) > 0 {
@@ -599,23 +506,11 @@ func (r *report) String() string {
 		buf.WriteString(p.String())
 	}
 
-	if len(r.release.diagnostics) > 0 {
-		buf.WriteString("# diagnostics\n")
-		for _, d := range r.release.diagnostics {
-			fmt.Fprintln(buf, d)
-		}
-		buf.WriteByte('\n')
-	}
-
 	buf.WriteString("# summary\n")
-	baseVersion := r.base.version
-	if r.base.modPath != r.release.modPath {
-		baseVersion = r.base.modPath + "@" + baseVersion
-	}
 	if r.base.versionInferred {
-		fmt.Fprintf(buf, "Inferred base version: %s\n", baseVersion)
+		fmt.Fprintf(buf, "Inferred base version: %s\n", r.base.version)
 	} else {
-		fmt.Fprintf(buf, "Base version: %s\n", baseVersion)
+		fmt.Fprintf(buf, "Base version: %s\n", r.base.version)
 	}
 
 	if r.haveBaseErrors {
@@ -635,7 +530,7 @@ func (r *report) String() string {
 }
 
 func (p *packageReport) String() string {
-	if len(p.Changes) == 0 && len(p.baseErrors) == 0 && len(p.releaseErrors) == 0 {
+	if len(p.Changes) == 0 && len(p.json.Changes) == 0 && len(p.baseErrors) == 0 && len(p.releaseErrors) == 0 {
 		return ""
 	}
 	buf := &strings.Builder{}
@@ -654,28 +549,36 @@ func (p *packageReport) String() string {
 		}
 		buf.WriteByte('\n')
 	}
-	if len(p.Changes) > 0 {
-		var compatible, incompatible []apidiff.Change
-		for _, c := range p.Changes {
-			if c.Compatible {
-				compatible = append(compatible, c)
-			} else {
-				incompatible = append(incompatible, c)
-			}
-		}
-		if len(incompatible) > 0 {
-			fmt.Fprintf(buf, "## incompatible changes\n")
-			for _, c := range incompatible {
-				fmt.Fprintln(buf, c.Message)
-			}
-		}
-		if len(compatible) > 0 {
-			fmt.Fprintf(buf, "## compatible changes\n")
-			for _, c := range compatible {
-				fmt.Fprintln(buf, c.Message)
-			}
-		}
+	var api, js [2][]string // [0] incompatible, [1] compatible messages
+	for _, c := range p.Changes {
+		api[b2i(c.Compatible)] = append(api[b2i(c.Compatible)], c.Message)
+	}
+	for _, c := range p.json.Changes {
+		js[b2i(c.Compatible)] = append(js[b2i(c.Compatible)], c.Message)
+	}
+	writeSection(buf, "incompatible changes", api[0])
+	writeSection(buf, "incompatible JSON changes", js[0])
+	writeSection(buf, "compatible changes", api[1])
+	writeSection(buf, "compatible JSON changes", js[1])
+	if len(p.Changes)+len(p.json.Changes) > 0 {
 		buf.WriteByte('\n')
 	}
 	return buf.String()
+}
+
+func writeSection(buf *strings.Builder, title string, msgs []string) {
+	if len(msgs) == 0 {
+		return
+	}
+	fmt.Fprintf(buf, "## %s\n", title)
+	for _, m := range msgs {
+		fmt.Fprintln(buf, m)
+	}
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
