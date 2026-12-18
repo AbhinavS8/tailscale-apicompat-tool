@@ -24,7 +24,7 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-// stableDirective marks a package whose API and JSON encoding are checked.
+// stableDirective marks a package whose API is checked.
 // It goes in the comment block directly above the package clause.
 const stableDirective = "//apicompat:stable"
 
@@ -375,7 +375,7 @@ func downloadModule(ctx context.Context, m module.Version) (modRoot string, err 
 }
 
 // makeReleaseReport pairs the loaded packages of base and release by path and
-// reports the API and JSON changes in each.
+// reports the API changes in each.
 func makeReleaseReport(base, release moduleInfo) report {
 	r := report{base: base, release: release}
 	for _, pair := range zipPackages(base.modPath, base.pkgs, release.modPath, release.pkgs) {
@@ -407,7 +407,6 @@ func makeReleaseReport(base, release moduleInfo) report {
 				baseErrors:    basePkg.Errors,
 				releaseErrors: releasePkg.Errors,
 				Report:        apidiff.Report{Changes: changes},
-				json:          jsonChanges(basePkg.Types, releasePkg.Types),
 			})
 		}
 	}
@@ -415,8 +414,7 @@ func makeReleaseReport(base, release moduleInfo) report {
 }
 
 type packageReport struct {
-	apidiff.Report                       // Go API changes
-	json                      jsonReport // JSON encoding changes
+	apidiff.Report            // Go API changes
 	path                      string
 	baseErrors, releaseErrors []packages.Error
 }
@@ -482,9 +480,6 @@ func (r *report) addPackage(p packageReport) {
 		for _, c := range p.Changes {
 			r.haveIncompatibleChanges = r.haveIncompatibleChanges || !c.Compatible
 		}
-		for _, c := range p.json.Changes {
-			r.haveIncompatibleChanges = r.haveIncompatibleChanges || !c.Compatible
-		}
 	}
 	if len(p.baseErrors) > 0 {
 		r.haveBaseErrors = true
@@ -530,7 +525,7 @@ func (r *report) String() string {
 }
 
 func (p *packageReport) String() string {
-	if len(p.Changes) == 0 && len(p.json.Changes) == 0 && len(p.baseErrors) == 0 && len(p.releaseErrors) == 0 {
+	if len(p.Changes) == 0 && len(p.baseErrors) == 0 && len(p.releaseErrors) == 0 {
 		return ""
 	}
 	buf := &strings.Builder{}
@@ -549,18 +544,13 @@ func (p *packageReport) String() string {
 		}
 		buf.WriteByte('\n')
 	}
-	var api, js [2][]string // [0] incompatible, [1] compatible messages
+	var api [2][]string // [0] incompatible, [1] compatible messages
 	for _, c := range p.Changes {
 		api[b2i(c.Compatible)] = append(api[b2i(c.Compatible)], c.Message)
 	}
-	for _, c := range p.json.Changes {
-		js[b2i(c.Compatible)] = append(js[b2i(c.Compatible)], c.Message)
-	}
 	writeSection(buf, "incompatible changes", api[0])
-	writeSection(buf, "incompatible JSON changes", js[0])
 	writeSection(buf, "compatible changes", api[1])
-	writeSection(buf, "compatible JSON changes", js[1])
-	if len(p.Changes)+len(p.json.Changes) > 0 {
+	if len(p.Changes) > 0 {
 		buf.WriteByte('\n')
 	}
 	return buf.String()

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"go/types"
 	"os"
 	"path/filepath"
@@ -69,16 +68,13 @@ func TestNoLongerMarked(t *testing.T) {
 	base := moduleInfo{modPath: "example.com/m", pkgPaths: map[string]bool{"a": true}, pkgs: []*packages.Package{pkg()}}
 	release := moduleInfo{modPath: "example.com/m", pkgPaths: map[string]bool{"a": false}, pkgs: []*packages.Package{pkg()}}
 
-	r, err := makeReleaseReport(context.Background(), base, release)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := makeReleaseReport(base, release)
 	if !r.haveIncompatibleChanges || r.isSuccessful() {
 		t.Errorf("removing the marker should be an incompatible change; report:\n%s", r.String())
 	}
 
 	release.pkgPaths["a"] = true
-	if r, _ := makeReleaseReport(context.Background(), base, release); !r.isSuccessful() {
+	if r := makeReleaseReport(base, release); !r.isSuccessful() {
 		t.Errorf("unchanged marked package should pass; report:\n%s", r.String())
 	}
 }
